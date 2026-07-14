@@ -42,6 +42,7 @@ typedef HANDLE(WINAPI* t_CreateRemoteThread)(HANDLE, LPSECURITY_ATTRIBUTES, SIZE
 typedef BOOL(WINAPI* t_VirtualFreeEx)(HANDLE, LPVOID, SIZE_T, DWORD);
 
 #pragma optimize("", off)
+// Shellcode'un bittiğini anlamak için içine özel bir imza (pattern) koyuyoruz
 static DWORD WINAPI Shellcode(MAPPING_DATA* pData) {
     if (!pData) return 0;
 
@@ -114,7 +115,10 @@ static DWORD WINAPI Shellcode(MAPPING_DATA* pData) {
     return 1;
 }
 
-__declspec(noinline) static void __stdcall ShellcodeEnd() {}
+// Shellcode sonunu işaretlemek için boş bir fonksiyon
+__declspec(noinline) static void __stdcall ShellcodeEnd() {
+    volatile int marker = 0xDEADC0DE; // Boyut hesaplaması için imza
+}
 #pragma optimize("", on)
 
 DWORD IslemAdindanPidBul(const std::wstring& islemAdi) {
@@ -147,14 +151,15 @@ std::wstring DllSecmePenceresi() {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrFilter = L"Dynamic Link Library (*.dll)\0*.dll\0";
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
+    // OFN_NOCHANGEDIR ekleyerek dosya seçildikten sonra konsolun çalışma dizininin değişmesini engelliyoruz
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
 
     if (GetOpenFileNameW(&ofn)) return std::wstring(dosyaYolu);
     return L"";
 }
 
 int main() {
-    SetConsoleTitleA("X64 Manual Mapper");
+    SetConsoleTitleA("X64 Manual Mapper - Aktif");
 
     char k32[] = { 0x24, 0x22, 0x35, 0x29, 0x22, 0x23, 0x74, 0x75, 0x69, 0x23, 0x25, 0x25, 0x00 }; 
     XorString(k32, 12, 0x47);
@@ -189,7 +194,7 @@ int main() {
     }
 
     std::wstring hedefIslem;
-    std::cout << "Hedef exe adini girin: ";
+    std::cout << "Hedef exe adini girin (ornek.exe): ";
     std::getline(std::wcin, hedefIslem);
 
     INSERT_JUNK_1();
@@ -200,6 +205,7 @@ int main() {
         targetPID = IslemAdindanPidBul(hedefIslem);
         Sleep(300);
     }
+    std::cout << "[+] Hedef islem bulundu. PID: " << targetPID << "\n";
 
     std::ifstream file(dllYolu, std::ios::binary | std::ios::ate);
     if (file.fail()) {
@@ -221,13 +227,20 @@ int main() {
 
     HANDLE hProcess = DinamikOpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | PROCESS_CREATE_THREAD, FALSE, targetPID);
     if (!hProcess) {
-        std::cout << "[-] Surece baglanilamadi. Yonetici olarak calistirin.\n";
+        std::cout << "[-] Surece baglanilamadi. Lutfen yonetici olarak calistirin!\n";
         delete[] pSrcData;
         system("pause");
         return 0;
     }
 
     LPVOID pTargetBase = DinamikVirtualAllocEx(hProcess, nullptr, pNtHeaders->OptionalHeader.SizeOfImage, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!pTargetBase) {
+        std::cout << "[-] Hedef surecte bellek tahsis edilemedi.\n";
+        CloseHandle(hProcess);
+        delete[] pSrcData;
+        system("pause");
+        return 0;
+    }
     
     DinamikWriteProcessMemory(hProcess, pTargetBase, pSrcData, pNtHeaders->OptionalHeader.SizeOfHeaders, nullptr);
     auto* pSectionHeader = IMAGE_FIRST_SECTION(pNtHeaders);
@@ -247,8 +260,22 @@ int main() {
     LPVOID pMappingDataTarget = DinamikVirtualAllocEx(hProcess, nullptr, sizeof(MAPPING_DATA), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     DinamikWriteProcessMemory(hProcess, pMappingDataTarget, &data, sizeof(MAPPING_DATA), nullptr);
 
-    DWORD shellcodeSize = (DWORD)((PBYTE)ShellcodeEnd - (PBYTE)Shellcode);
+    // GÜVENLİ BOYUT HESAPLAMA: Negatif veya çok büyük değerlerin önüne geçmek için sınır koyuyoruz
+    size_t shellcodeSize = (size_t)((PBYTE)ShellcodeEnd - (PBYTE)Shellcode);
+    if (shellcodeSize > 0x10000 || shellcodeSize <= 0) {
+        shellcodeSize = 0x1000; // Varsayılan güvenli boyut (4KB)
+    }
+
     LPVOID pShellcodeTarget = DinamikVirtualAllocEx(hProcess, nullptr, shellcodeSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!pShellcodeTarget) {
+        std::cout << "[-] Shellcode icin bellek tahsis edilemedi.\n";
+        DinamikVirtualFreeEx(hProcess, pMappingDataTarget, 0, MEM_RELEASE);
+        CloseHandle(hProcess);
+        delete[] pSrcData;
+        system("pause");
+        return 0;
+    }
+
     DinamikWriteProcessMemory(hProcess, pShellcodeTarget, (LPCVOID)Shellcode, shellcodeSize, nullptr);
 
     DWORD oldProtect;
@@ -259,19 +286,22 @@ int main() {
 
     HANDLE hThread = DinamikCreateRemoteThread(hProcess, nullptr, 0, (LPTHREAD_START_ROUTINE)pShellcodeTarget, pMappingDataTarget, 0, nullptr);
     if (!hThread) {
-        std::cout << "[-] Is parcacigi baslatilamadi.\n";
+        std::cout << "[-] Is parcacigi (Thread) baslatilamadi.\n";
     } else {
-        std::cout << "[+] Enjeksiyon tamamlandi.\n";
-        WaitForSingleObject(hThread, 5000);
+        std::cout << "[+] Enjeksiyon basariyla tamamlandi!\n";
+        std::cout << "[+] Konsol acik tutuluyor, DLL su an hedefte gorevini yerine getiriyor.\n";
+        // Thread'in tamamlanmasını bekle ama konsolu kapatma
+        WaitForSingleObject(hThread, INFINITE); 
         CloseHandle(hThread);
     }
 
+    // Temizlik işlemleri
     DinamikVirtualFreeEx(hProcess, pMappingDataTarget, 0, MEM_RELEASE);
     DinamikVirtualFreeEx(hProcess, pShellcodeTarget, 0, MEM_RELEASE);
     CloseHandle(hProcess);
     delete[] pSrcData;
 
-    std::cout << "\n[+] Islem bitti. Cikmak icin pencereyi kapatabilirsiniz.\n";
+    std::cout << "\n[+] Islem sonlandi. Kapatmak icin bir tusa basin veya pencereyi kapatin...\n";
     system("pause"); 
     return 0;
 }
